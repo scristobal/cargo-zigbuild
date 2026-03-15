@@ -3,6 +3,7 @@ mod check;
 mod clippy;
 mod doc;
 mod install;
+pub mod ios;
 pub mod linux;
 pub mod macos;
 mod run;

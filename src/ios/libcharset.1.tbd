@@ -1,0 +1,17 @@
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ arm64-ios, x86_64-ios-simulator, arm64-ios-simulator ]
+uuids:
+  - target:          arm64-ios
+    value:           00000000-0000-0000-0000-000000000000
+  - target:          x86_64-ios-simulator
+    value:           00000000-0000-0000-0000-000000000000
+  - target:          arm64-ios-simulator
+    value:           00000000-0000-0000-0000-000000000000
+install-name:    '/usr/lib/libcharset.1.dylib'
+current-version: 2
+compatibility-version: 2
+exports:
+  - targets:         [ arm64-ios, x86_64-ios-simulator, arm64-ios-simulator ]
+    symbols:         [ _libcharset_set_relocation_prefix, _locale_charset ]
+...

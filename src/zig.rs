@@ -16,6 +16,7 @@ use serde::Deserialize;
 use target_lexicon::{Architecture, Environment, OperatingSystem, Triple};
 
 use crate::linux::ARM_FEATURES_H;
+use crate::ios::{LIBCHARSET_TBD as IOS_LIBCHARSET_TBD, LIBICONV_TBD as IOS_LIBICONV_TBD};
 use crate::macos::{LIBCHARSET_TBD, LIBICONV_TBD};
 
 /// Zig linker wrapper
@@ -68,6 +69,7 @@ struct TargetInfo {
     is_riscv64: bool,
     is_mips32: bool,
     is_macos: bool,
+    is_ios: bool,
     is_ohos: bool,
     is_freebsd: bool,
 }
@@ -90,6 +92,7 @@ impl TargetInfo {
                 .map(|x| x.starts_with("mips") && !x.starts_with("mips64"))
                 .unwrap_or_default(),
             is_macos: target.map(|x| x.contains("macos")).unwrap_or_default(),
+            is_ios: target.map(|x| x.contains("ios")).unwrap_or_default(),
             is_ohos: target.map(|x| x.contains("ohos")).unwrap_or_default(),
             is_freebsd: target.map(|x| x.contains("freebsd")).unwrap_or_default(),
         }
@@ -162,6 +165,16 @@ impl Zig {
                 new_cmd_args.push("-lcharset".to_string());
             }
             self.add_macos_specific_args(&mut new_cmd_args, &zig_version)?;
+        } else if target_info.is_ios {
+            if self.should_add_libcharset(cmd_args, &zig_version) {
+                new_cmd_args.push("-lcharset".to_string());
+            }
+            let is_simulator = target_info
+                .target
+                .as_ref()
+                .map(|t| t.contains("simulator"))
+                .unwrap_or(false);
+            self.add_ios_specific_args(&mut new_cmd_args, &zig_version, is_simulator)?;
         }
 
         let mut child = Self::command()?
@@ -219,7 +232,9 @@ impl Zig {
         if self.has_undefined_dynamic_lookup(&link_args) {
             link_args.push("-Wl,-undefined=dynamic_lookup".to_string());
         }
-        if target_info.is_macos && self.should_add_libcharset(&link_args, &zig_version) {
+        if (target_info.is_macos || target_info.is_ios)
+            && self.should_add_libcharset(&link_args, &zig_version)
+        {
             link_args.push("-lcharset".to_string());
         }
         if target_info.is_windows_msvc {
@@ -357,7 +372,7 @@ impl Zig {
                 return args_march;
             }
         }
-        if target_info.is_macos {
+        if target_info.is_macos || target_info.is_ios {
             if arg.starts_with("-Wl,-exported_symbols_list,") {
                 // zig doesn't support -exported_symbols_list arg
                 // https://clang.llvm.org/docs/ClangCommandLineReference.html#cmdoption-clang-exported_symbols_list
@@ -433,6 +448,51 @@ impl Zig {
         let deps_dir = cache_dir.join("deps");
         fs::create_dir_all(&deps_dir)?;
         write_tbd_files(&deps_dir)?;
+        new_cmd_args.push("-L".to_string());
+        new_cmd_args.push(format!("{}", deps_dir.display()));
+        Ok(())
+    }
+
+    fn add_ios_specific_args(
+        &self,
+        new_cmd_args: &mut Vec<String>,
+        zig_version: &semver::Version,
+        is_simulator: bool,
+    ) -> Result<()> {
+        let sdkroot = Self::ios_sdk_root(is_simulator);
+        if (zig_version.major, zig_version.minor) >= (0, 12) {
+            // Zig 0.12.0+ requires passing `--sysroot`
+            if let Some(ref sdkroot) = sdkroot {
+                new_cmd_args.push(format!("--sysroot={}", sdkroot.display()));
+            }
+        }
+        if let Some(ref sdkroot) = sdkroot {
+            let include_prefix = if (zig_version.major, zig_version.minor) < (0, 14) {
+                sdkroot
+            } else {
+                Path::new("/")
+            };
+            new_cmd_args.extend_from_slice(&[
+                "-isystem".to_string(),
+                format!("{}", include_prefix.join("usr").join("include").display()),
+                format!("-L{}", include_prefix.join("usr").join("lib").display()),
+                format!(
+                    "-F{}",
+                    include_prefix
+                        .join("System")
+                        .join("Library")
+                        .join("Frameworks")
+                        .display()
+                ),
+                "-DTARGET_OS_IPHONE=1".to_string(),
+            ]);
+        }
+
+        // Add the deps directory that contains `.tbd` files to the library search path
+        let cache_dir = cache_dir();
+        let deps_dir = cache_dir.join("deps-ios");
+        fs::create_dir_all(&deps_dir)?;
+        write_ios_tbd_files(&deps_dir)?;
         new_cmd_args.push("-L".to_string());
         new_cmd_args.push(format!("{}", deps_dir.display()));
         Ok(())
@@ -624,6 +684,14 @@ impl Zig {
                         cmd.env("PKG_CONFIG_SYSROOT_DIR", sdkroot);
                     }
                 }
+            } else if raw_target.contains("apple-ios") {
+                let is_simulator =
+                    raw_target.ends_with("-sim") || raw_target.starts_with("x86_64");
+                if let Some(sdkroot) = Self::ios_sdk_root(is_simulator) {
+                    if env::var_os("PKG_CONFIG_SYSROOT_DIR").is_none() {
+                        cmd.env("PKG_CONFIG_SYSROOT_DIR", sdkroot);
+                    }
+                }
             }
 
             // Enable unstable `target-applies-to-host` option automatically
@@ -644,6 +712,8 @@ impl Zig {
             if raw_target.contains("apple-darwin") {
                 // everyone seems to miss `#import <TargetConditionals.h>`...
                 options.push("-DTARGET_OS_IPHONE=0".to_string());
+            } else if raw_target.contains("apple-ios") {
+                options.push("-DTARGET_OS_IPHONE=1".to_string());
             }
             let escaped_options = shlex::try_join(options.iter().map(|s| &s[..]))?;
             let bindgen_env = "BINDGEN_EXTRA_CLANG_ARGS";
@@ -963,7 +1033,11 @@ impl Zig {
 ",
                     );
                 }
-                write_tbd_files(&deps_dir)?;
+                if target.contains("apple-ios") {
+                    write_ios_tbd_files(&deps_dir)?;
+                } else {
+                    write_tbd_files(&deps_dir)?;
+                }
             } else if target.contains("arm") && target.contains("linux") {
                 // See https://github.com/ziglang/zig/issues/3287
                 if let Ok(lib_dir) = Zig::lib_dir() {
@@ -1008,6 +1082,8 @@ impl Zig {
         let (system_name, system_processor) = match (os.as_str(), arch.as_str()) {
             ("darwin", "x86_64") => ("Darwin", "x86_64"),
             ("darwin", "aarch64") => ("Darwin", "arm64"),
+            ("ios", "aarch64") => ("iOS", "arm64"),
+            ("ios", "x86_64") => ("iOS", "x86_64"),
             ("linux", arch) => {
                 let cmake_arch = match arch {
                     "powerpc" => "ppc",
@@ -1083,6 +1159,41 @@ set(CMAKE_CXX_LINKER_DEPFILE_SUPPORTED FALSE)"#,
             _ => None,
         }
     }
+
+    #[cfg(target_os = "macos")]
+    fn ios_sdk_root(is_simulator: bool) -> Option<PathBuf> {
+        match env::var_os("SDKROOT") {
+            Some(sdkroot) if !sdkroot.is_empty() => return Some(sdkroot.into()),
+            _ => {}
+        }
+        let sdk = if is_simulator {
+            "iphonesimulator"
+        } else {
+            "iphoneos"
+        };
+        let output = Command::new("xcrun")
+            .args(["--sdk", sdk, "--show-sdk-path"])
+            .output();
+        if let Ok(output) = output {
+            if output.status.success() {
+                if let Ok(stdout) = String::from_utf8(output.stdout) {
+                    let stdout = stdout.trim();
+                    if !stdout.is_empty() {
+                        return Some(stdout.into());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn ios_sdk_root(_is_simulator: bool) -> Option<PathBuf> {
+        match env::var_os("SDKROOT") {
+            Some(sdkroot) if !sdkroot.is_empty() => Some(sdkroot.into()),
+            _ => None,
+        }
+    }
 }
 
 fn write_file(path: &Path, content: &str) -> Result<(), anyhow::Error> {
@@ -1097,6 +1208,13 @@ fn write_tbd_files(deps_dir: &Path) -> Result<(), anyhow::Error> {
     write_file(&deps_dir.join("libiconv.tbd"), LIBICONV_TBD)?;
     write_file(&deps_dir.join("libcharset.1.tbd"), LIBCHARSET_TBD)?;
     write_file(&deps_dir.join("libcharset.tbd"), LIBCHARSET_TBD)?;
+    Ok(())
+}
+
+fn write_ios_tbd_files(deps_dir: &Path) -> Result<(), anyhow::Error> {
+    write_file(&deps_dir.join("libiconv.tbd"), IOS_LIBICONV_TBD)?;
+    write_file(&deps_dir.join("libcharset.1.tbd"), IOS_LIBCHARSET_TBD)?;
+    write_file(&deps_dir.join("libcharset.tbd"), IOS_LIBCHARSET_TBD)?;
     Ok(())
 }
 
@@ -1290,6 +1408,18 @@ pub fn prepare_zig_linker(target: &str) -> Result<ZigWrapper> {
             } else {
                 cc_args.push(format!("-target {arch}-macos-gnu{abi_suffix}"));
             }
+        }
+        OperatingSystem::IOS(_) => {
+            // x86_64-apple-ios is always simulator (no x86_64 iOS devices ever existed)
+            // aarch64-apple-ios-sim has Environment::Sim
+            let zig_os_env = if triple.environment == Environment::Sim
+                || triple.architecture == Architecture::X86_64
+            {
+                "ios-simulator"
+            } else {
+                "ios-none"
+            };
+            cc_args.push(format!("-target {arch}-{zig_os_env}{abi_suffix}"));
         }
         OperatingSystem::Windows { .. } => {
             let zig_arch = match arch.as_str() {
